@@ -699,46 +699,73 @@ def play_music(tracks: list) -> dict:
 @mcp.tool()
 def search_album(query: str) -> dict:
     """
-    Search for an album (by album title and/or artist) and return its tracks.
+    Search VK for albums and user playlists matching a title and/or artist.
+
+    Returns up to 20 official albums and up to 20 user-created playlists, split into
+    two separate lists so the caller can apply the right priority:
+
+      - "albums": official artist/label releases.
+      - "playlists": playlists assembled by VK users — often the only place a
+        non-official "album" actually exists, since VK doesn't index those as albums.
+
+    Each entry has "title", "owner_id", "album_id", "access_key" (may be empty) and
+    "track_count". Pass owner_id/album_id/access_key straight to play_album to start
+    playback — do not call this again to fetch tracks, play_album fetches them itself.
+
+    Picking logic:
+      - Default (user asked for an "album"): if "albums" has a clear match (not
+        necessarily exact wording, but clearly the right release), play that one.
+        Only if "albums" has no good match, fall back to the best match in "playlists".
+      - If the user explicitly asked for a "playlist" (плейлист) rather than an
+        "album" (альбом): ignore "albums" entirely and pick straight from "playlists".
     """
     q = (query or "").strip()
     if not q:
         return {"error": "No query specified"}
     try:
-        resp = _vk_call("audio.searchAlbums", {"q": q, "count": 5, "offset": 0})
-        albums = resp.get("items", [])
-        results = []
-        for album in albums:
-            owner = album.get("owner_id")
-            album_id = album.get("id") or album.get("playlist_id")
-            title = album.get("title")
-            if not owner or not album_id:
+        # Step 1: catalog.getAudioSearch only returns a stub with a "section_id" —
+        # the actual results (tracks/playlists/albums/artists) are fetched separately.
+        search_resp = _vk_call("catalog.getAudioSearch", {"query": q, "count": 20})
+        catalog = search_resp.get("catalog") or {}
+        section_id = catalog.get("default_section")
+        if not section_id:
+            sections = catalog.get("sections", [])
+            section_id = sections[0]["id"] if sections else None
+        if not section_id:
+            return {"status": "ok", "albums": [], "playlists": []}
+
+        # Step 2: fetch the section body. response.playlists is a flat list covering
+        # every playlist/album block referenced anywhere in this section. VK tells
+        # official releases apart from user playlists via "album_type":
+        #   "main_only" / "main_feat" -> official artist album
+        #   "playlist"                -> user-created playlist
+        section_resp = _vk_call("catalog.getSection", {"section_id": section_id})
+        all_playlists = section_resp.get("playlists", [])
+
+        def _fmt(p: dict) -> dict:
+            main_artists = [a["name"] for a in p.get("main_artists", []) if a.get("name")]
+            entry = {
+                "title": p.get("title"),
+                "owner_id": p.get("owner_id"),
+                "album_id": p.get("id"),
+                "access_key": p.get("access_key", ""),
+                "track_count": p.get("count"),
+            }
+            if main_artists:
+                entry["main_artists"] = main_artists
+            return entry
+
+        albums, playlists = [], []
+        for p in all_playlists:
+            if p.get("owner_id") is None or not p.get("id"):
                 continue
-            # fetch tracks in album
-            try:
-                tracks_resp = _vk_call("audio.get", {"owner_id": owner, "album_id": album_id, "count": 500})
-                tracks = tracks_resp.get("items", [])
-            except Exception as e:
-                tracks = []
-                log.warning("Failed to fetch album tracks %s/%s: %s", owner, album_id, e)
-            results.append({
-                "album_title": title,
-                "owner_id": owner,
-                "album_id": album_id,
-                "access_key": album.get("access_key", ""),
-                "tracks": [
-                    {
-                        "artist": t.get("artist"),
-                        "title": t.get("title"),
-                        "duration": t.get("duration"),
-                        "track_id": t.get("id"),
-                        "owner_id": t.get("owner_id"),
-                        # 'url': t.get("url"),  # commented out: URL is retrieved only by play_music
-                    }
-                    for t in tracks
-                ],
-            })
-        return {"status": "ok", "albums": results}
+            album_type = p.get("album_type")
+            if album_type in ("main_only", "main_feat"):
+                albums.append(_fmt(p))
+            elif album_type == "playlist":
+                playlists.append(_fmt(p))
+
+        return {"status": "ok", "albums": albums[:20], "playlists": playlists[:20]}
     except Exception as e:
         log.exception("search_album error: %s", e)
         return {"error": str(e)}

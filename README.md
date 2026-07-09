@@ -9,7 +9,7 @@ Exposes tools over HTTP via [mcpo](https://github.com/open-webui/mcpo).
 | Tool | Description |
 |---|---|
 | `search_tracks` | Search VK Audio by artist / title |
-| `search_album` | Search albums and list their tracks |
+| `search_album` | Search both official albums and user-created playlists (returned as two separate lists) |
 | `play_music` | Queue and play one or several tracks by ID |
 | `play_album` | Queue all tracks from an album/playlist by ID (safe for large albums) |
 | `play_user_audio` | Queue a user's full audio library (own or by ID), with optional shuffle |

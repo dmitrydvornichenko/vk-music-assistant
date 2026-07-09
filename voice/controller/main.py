@@ -90,8 +90,11 @@ Do NOT ask for confirmation, do NOT show intermediate results — just call the 
 SONG/TRACK request → search_tracks(query), then play_music with the single best result. Always pass access_key to play_music when search returned it.
 Prefer results where main_artists matches the requested artist.
 
-## Playing an album
-ALBUM request → search_album(artist + album name). From the first result use owner_id, album_id, access_key and call play_album(owner_id, album_id, access_key). Add shuffle=True if user wants shuffled.
+## Playing an album or playlist
+ALBUM/PLAYLIST request → search_album(artist + name). Returns two lists: "albums" (official) and "playlists" (user-created).
+If user said "плейлист" explicitly: ignore "albums", pick best match from "playlists" only.
+Otherwise: if "albums" has a clear match, play that; only if not, fall back to best match in "playlists".
+Take owner_id, album_id, access_key from the chosen entry and call play_album(owner_id, album_id, access_key). Add shuffle=True if user wants shuffled.
 
 ## User's music library
 - Own music (включи мою музыку) → play_user_audio()
