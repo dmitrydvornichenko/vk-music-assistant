@@ -170,6 +170,28 @@ async def _handle_input(page, data: dict) -> None:
 
 # ── Silent token refresh ──────────────────────────────────────────────────────
 
+async def _dump_debug_state(page, label: str) -> None:
+    """Save a screenshot + HTML snapshot for debugging an unexpected login page.
+
+    VK changes its login/OAuth frontend without notice (hashed CSS classes get
+    renamed, flows get restructured). When a selector stops matching or a redirect
+    goes somewhere unexpected, capturing what the page actually looked like at that
+    moment beats guessing from server logs alone. Dumps go next to STATE_FILE (a
+    persisted volume) so they survive container restarts.
+    """
+    try:
+        debug_dir = STATE_FILE.parent / "debug"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        png_path = debug_dir / f"{ts}_{label}.png"
+        html_path = debug_dir / f"{ts}_{label}.html"
+        await page.screenshot(path=str(png_path))
+        html_path.write_text(await page.content())
+        log.info("Debug dump saved: %s / %s (url=%s)", png_path, html_path, page.url)
+    except Exception as e:
+        log.debug("Failed to save debug dump: %s", e)
+
+
 async def _silent_refresh() -> tuple | None:
     """
     Open a throwaway Chromium context with the saved session state and refresh token.
@@ -226,21 +248,62 @@ async def _silent_refresh() -> tuple | None:
         await asyncio.sleep(1 + random.random())  # Random 1-2s delay to avoid detection
 
         # Step 3: Navigate to OAuth URL (always revoke=1)
-        await page.goto(_oauth_url(), wait_until="domcontentloaded", timeout=15_000)
-
-        # Step 4: Wait for "Continue as ..." button
-        log.info("Silent refresh: waiting for 'Continue as' button...")
         try:
-            await page.wait_for_selector(".vkc__LoginConnectOrPhone__connectButton", timeout=60_000)
+            await page.goto(_oauth_url(), wait_until="domcontentloaded", timeout=15_000)
         except Exception as e:
-            log.warning("Silent refresh: 'Continue as' button not found within 60s: %s", e)
+            # VK's SPA sometimes client-side-redirects away (observed: straight to
+            # vk.com/feed) before this navigation settles. That's a real failure mode,
+            # not noise — dump state so we can see what triggered it instead of just
+            # logging a Playwright stack trace.
+            log.warning("Silent refresh: OAuth navigation interrupted (url=%s): %s", page.url, e)
+            await _dump_debug_state(page, "oauth_nav_interrupted")
+            return None
+
+        if "oauth.vk.com" not in page.url:
+            log.warning("Silent refresh: expected OAuth page but landed on %s", page.url)
+            await _dump_debug_state(page, "unexpected_redirect")
+            return None
+
+        # Step 4: Wait for "Continue as ..." button.
+        # VK has rewritten its login UI at least twice (old "vkc__" CSS-module classes,
+        # then a "vkui" component library with its own hashed classes) — hardcoding a
+        # class name breaks every time VK ships a new frontend build. data-test-id is
+        # VK's own stable hook for this exact button, so prefer it; keep the old class
+        # and a text-based locator as fallbacks in case that changes again too.
+        log.info("Silent refresh: waiting for 'Continue as' button...")
+        button = None
+        for locator in (
+            '[data-test-id="continue-as-button"]',
+            ".vkc__LoginConnectOrPhone__connectButton",
+        ):
+            try:
+                await page.wait_for_selector(locator, timeout=20_000)
+                button = locator
+                break
+            except Exception:
+                continue
+        if button is None:
+            try:
+                await page.get_by_text(re.compile(r"Продолжить как|Continue as", re.I)).first.wait_for(timeout=20_000)
+                button = "text"
+            except Exception:
+                pass
+        if button is None:
+            log.warning(
+                "Silent refresh: 'Continue as' button not found within timeout (url=%s)",
+                page.url,
+            )
+            await _dump_debug_state(page, "button_not_found")
             return None
 
         # Step 5: Click button after random 1-2 second delay
         delay = 1 + random.random()
-        log.debug("Silent refresh: clicking button after %.2fs delay", delay)
+        log.debug("Silent refresh: clicking button (%s) after %.2fs delay", button, delay)
         await asyncio.sleep(delay)
-        await page.click(".vkc__LoginConnectOrPhone__connectButton")
+        if button == "text":
+            await page.get_by_text(re.compile(r"Продолжить как|Continue as", re.I)).first.click()
+        else:
+            await page.click(button)
 
         # Step 6: Wait for redirect to blank.html and extract token
         log.info("Silent refresh: waiting for redirect to blank.html...")
