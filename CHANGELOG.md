@@ -28,7 +28,7 @@ VK moved to the vk.ru domain and VK ID login (July 2026); token refresh and play
 - Published ports bind to `BIND_ADDR` (default `0.0.0.0`).
 - Sound server address inside the containers is `DOCKER_PULSE_SERVER` (default
   `unix:/tmp/pulse/native`). README: one "Audio output" section — PipeWire, PulseAudio,
-  Windows via WSL2 + WSLg or pulseaudio-win32 over TCP, macOS.
+  Windows (pulseaudio-win32 over TCP, or WSLg), macOS.
 - `.env.example`: `VK_TOKEN` is empty by default (the auth service provides the token).
 - Dependencies: playwright 1.58.0 → 1.65.3, aiohttp 3.13.3 → 3.14.5, mcp 1.26.0 → 1.30.0
   (2.x is not usable yet: mcpo requires `mcp<2`), mcpo 0.0.19 → 0.0.22, requests 2.32.5 → 2.34.2,
