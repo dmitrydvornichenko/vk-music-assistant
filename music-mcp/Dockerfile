@@ -18,4 +18,4 @@ RUN pip install --upgrade pip \
 
 COPY music_mcp.py .
 
-CMD ["mcpo", "--port", "8001", "--", "python", "/app/music_mcp.py"]
+CMD ["mcpo", "--host", "0.0.0.0", "--port", "8001", "--", "python", "/app/music_mcp.py"]

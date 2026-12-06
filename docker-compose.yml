@@ -14,14 +14,14 @@ services:
     env_file: .env
     environment:
       TOKEN_FILE: /data/.vk_token
-      PULSE_SERVER: unix:/tmp/pulse-native
+      PULSE_SERVER: unix:/tmp/pulse/native
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - vk_data:/data
-      - ${PULSE_SOCKET_PATH:-/run/user/1000/pulse/native}:/tmp/pulse-native:ro
+      - ${PULSE_DIR:-/run/user/1000/pulse}:/tmp/pulse:ro
     ports:
-      - "${MCP_PORT:-8001}:8001"
+      - "${BIND_ADDR:-0.0.0.0}:${MCP_PORT:-8001}:8001"
 
   # ── Auth server (remote-browser VK login + token auto-refresh) ────────────
   auth:
@@ -37,7 +37,7 @@ services:
     volumes:
       - vk_data:/data
     ports:
-      - "${AUTH_PORT:-8080}:8080"
+      - "${BIND_ADDR:-0.0.0.0}:${AUTH_PORT:-8080}:8080"
 
   # ── Голосовой ассистент ─────────────────────────────────────────────────────
   stt:
@@ -105,7 +105,7 @@ services:
       context: ./voice/controller
     env_file: .env
     environment:
-      - PULSE_SERVER=unix:/tmp/pulse-native
+      - PULSE_SERVER=unix:/tmp/pulse/native
       - OMP_NUM_THREADS=1
       - LOG_LEVEL=INFO
       - AUDIO_RATE=16000
@@ -139,7 +139,7 @@ services:
       - FOLLOW_UP_TIMEOUT=7.0
       - USE_TEXT_PREPROCESSOR=true
     volumes:
-      - ${PULSE_SOCKET_PATH:-/run/user/1000/pulse/native}:/tmp/pulse-native:ro
+      - ${PULSE_DIR:-/run/user/1000/pulse}:/tmp/pulse:ro
       - ./voice/controller/wake_ref:/app/wake_ref
       - ./voice/controller/stop_ref:/app/stop_ref
       - ./voice/controller/wait_ref:/app/wait_ref

@@ -74,6 +74,12 @@ _pulse_default = "unix:{}/pulse/native".format(
 )
 PULSE_SERVER = os.environ.get("PULSE_SERVER", _pulse_default)
 MODE = os.environ.get("MODE", "stream").lower()
+
+# VK API endpoint — VK moved to the vk.ru domain in 2026 (api.vk.ru).
+VK_API_URL = os.environ.get("VK_API_URL", "https://api.vk.ru/method").rstrip("/")
+VK_API_VERSION = os.environ.get("VK_API_VERSION", "5.131")
+# Size of one HTTP Range piece when VK returns a direct .mp3 instead of HLS.
+MP3_CHUNK_BYTES = int(os.environ.get("MP3_CHUNK_BYTES", str(256 * 1024)))
 TEMP_DIR = os.environ.get("TEMP_DIR", "/tmp/music-mcp")
 
 os.makedirs(TEMP_DIR, exist_ok=True)
@@ -171,6 +177,11 @@ def _get_track_chunks(track):
     url = getattr(track, "url", None) or (track.get("url") if isinstance(track, dict) else None)
     if not url:
         raise ValueError("Track has no url")
+    # VK (2026) often returns a direct .mp3 URL instead of an HLS playlist.
+    from urllib.parse import urlparse
+    if urlparse(url).path.lower().endswith(".mp3"):
+        return _direct_mp3_chunks(url, track)
+
     urldir = os.path.dirname(url)
     playlist = req.get(url).text
 
@@ -222,6 +233,32 @@ def _get_track_chunks(track):
     return chunks
 
 
+def _direct_mp3_chunks(url: str, track) -> list:
+    """Split a plain MP3 URL into HTTP Range "segments" so pause/resume/skip
+    keep working the same way as with HLS chunks. ffmpeg resyncs on MP3 frames,
+    so a range starting mid-frame is fine."""
+    import requests as req
+    duration = 0.0
+    if isinstance(track, dict):
+        duration = float(track.get("duration") or 0)
+    size = 0
+    try:
+        h = req.head(url, allow_redirects=True, timeout=10)
+        size = int(h.headers.get("Content-Length") or 0)
+    except Exception as e:
+        log.warning("HEAD for mp3 failed, falling back to single chunk: %s", e)
+    base = {"file_url": url, "key_method": "NONE", "key_url": None, "key": None, "file": "track.mp3"}
+    if not size:
+        return [dict(base, extinf=duration)]
+    chunks = []
+    for start in range(0, size, MP3_CHUNK_BYTES):
+        end = min(size, start + MP3_CHUNK_BYTES) - 1
+        part = (end - start + 1) / size
+        chunks.append(dict(base, range=(start, end), extinf=duration * part))
+    log.debug("Direct mp3: %d range chunks, %d bytes, %.1fs", len(chunks), size, duration)
+    return chunks
+
+
 def _decrypt_chunk(chunk, retries: int = 4, backoff: float = 1.5) -> bytes:
     from urllib.error import URLError
     url = chunk["file_url"]
@@ -244,7 +281,10 @@ def _decrypt_chunk(chunk, retries: int = 4, backoff: float = 1.5) -> bytes:
                 cipher = AES.new(key, AES.MODE_CBC, iv=iv)
                 return unpad(cipher.decrypt(ciphered_data), AES.block_size)
             import requests as req
-            resp = req.get(url, timeout=15)
+            headers = {}
+            if chunk.get("range"):
+                headers["Range"] = "bytes=%d-%d" % tuple(chunk["range"])
+            resp = req.get(url, headers=headers, timeout=15)
             resp.raise_for_status()
             return resp.content
         except Exception as e:
@@ -259,7 +299,7 @@ def _download_and_save_mp3(output_path: str, chunks: list):
     os.close(fd)
     try:
         ffmpeg_proc = subprocess.Popen(
-            ["ffmpeg", "-y", "-f", "mpegts", "-i", "pipe:0", "-f", "mp3", "-c:a", "libmp3lame", "-q:a", "2", temp_path],
+            ["ffmpeg", "-y", "-i", "pipe:0", "-f", "mp3", "-c:a", "libmp3lame", "-q:a", "2", temp_path],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -304,11 +344,11 @@ def _vk_call(method: str, params: dict) -> dict:
 
     _reload_token_if_changed()
 
-    base = f"https://api.vk.com/method/{method}"
+    base = f"{VK_API_URL}/{method}"
     req_params = dict(params or {})
     if VK_TOKEN:
         req_params["access_token"] = VK_TOKEN
-    req_params.setdefault("v", "5.131")
+    req_params.setdefault("v", VK_API_VERSION)
     # Many audio endpoints accept extended=1 to include extra data
     if "extended" not in req_params:
         req_params["extended"] = 1
@@ -505,7 +545,7 @@ def _stream_music_thread(chunks: list, duration: float = 0.0):
         log.info("Streaming %d segments via ffmpeg/paplay...", len(chunks))
 
         ffmpeg_proc = subprocess.Popen(
-            ["ffmpeg", "-f", "mpegts", "-i", "pipe:0",
+            ["ffmpeg", "-i", "pipe:0",
              "-f", "s16le", "-ar", "44100", "-ac", "2", "pipe:1"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

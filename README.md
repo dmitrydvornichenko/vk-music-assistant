@@ -1,4 +1,52 @@
 # vk-music-assistant
+
+**Version 1.0.0** — see [CHANGELOG.md](CHANGELOG.md).
+
+Voice assistant + VK Audio player. The repository contains:
+
+| Service (docker compose) | What it does | GPU |
+|---|---|---|
+| `auth` | VK login through a remote headless browser, automatic token refresh | no |
+| `music-mcp` | MCP server (via mcpo, HTTP/OpenAPI) — search and play VK Audio | no |
+| `stt`, `tts`, `text_preprocessor`, `controller` | Voice assistant: wake word → STT → LLM with tool calls → TTS | yes |
+
+> VK moved to the **vk.ru** domain in 2026 (`vk.ru`, `oauth.vk.ru`, `id.vk.ru`, `api.vk.ru`) and
+> switched login to **VK ID**. Since 1.0.0 all VK endpoints are configurable in `.env`
+> (see [VK endpoints](#vk-endpoints)) and default to the vk.ru domain.
+
+## Quick start (Docker, recommended)
+
+Prerequisites: Docker with the compose plugin, and a PulseAudio-compatible sound server on the host
+for the user that owns `/run/user/1000` (PipeWire with `pipewire-pulse` works). On a headless
+server enable lingering so the sound server runs without a login: `sudo loginctl enable-linger <user>`.
+
+```bash
+git clone https://github.com/dmitrydvornichenko/vk-music-assistant.git
+cd vk-music-assistant
+cp .env.example .env              # VK_TOKEN can stay empty — the auth service gets it
+docker compose up --build -d auth music-mcp
+```
+
+1. Open `http://<host>:8080/auth` and log in to VK once (phone / QR / password, 2FA — all in the
+   streamed browser tab). The token is saved to the `vk_data` volume and refreshed every 6 h.
+2. Check: `curl -X POST http://<host>:8001/whoami -H 'Content-Type: application/json' -d '{}'`
+3. Play: `search_tracks` → `play_music` (see [Tools](#tools)).
+
+The voice assistant needs GPUs and the external volume `open-webui-data`
+(`docker volume create open-webui-data` if you don't run Open WebUI):
+`docker compose up --build -d`.
+
+### Docker notes
+
+- Ports are published on `BIND_ADDR` (default `0.0.0.0`). Set it to a LAN address in `.env`
+  to keep the services off other interfaces.
+- The whole PulseAudio runtime directory (`PULSE_DIR`, default `/run/user/1000/pulse`) is mounted
+  into `music-mcp` and `controller` as `/tmp/pulse`, not the socket file: if Docker starts before the
+  sound server, a missing socket file would otherwise be replaced by an empty directory.
+  On systemd hosts it also helps to start Docker after the user manager:
+  `/etc/systemd/system/docker.service.d/10-wait-user-audio.conf` with
+  `[Unit]` `Wants=user@1000.service` / `After=user@1000.service`.
+
 # MCP server
 
 Searches and plays music from VK Audio.  
@@ -24,25 +72,14 @@ Exposes tools over HTTP via [mcpo](https://github.com/open-webui/mcpo).
 | `volume_down` | Decrease system volume by 10% |
 | `music_health` | Health check: token status, current mode |
 
-## Quick start
+### Run locally (without Docker)
 
-### 1. Clone & configure
+Prerequisites: Python 3.11+, `ffmpeg`, `paplay` (pulseaudio-utils). You need a VK token
+(run the `auth` service once, or put a token into `VK_TOKEN`).
 
 ```bash
-git clone https://github.com/dmitrydvornichenko/vk-music-assistant.git
-cd vk-music-assistant
 cp .env.example .env
-# edit .env — at minimum set VK_TOKEN
-```
-
----
-
-### Run locally
-
-Prerequisites: Python 3.11+, `ffmpeg`, `paplay` (pulseaudio-utils).
-
-```bash
-pip install -r requirements.txt
+pip install -r music-mcp/requirements.txt
 ```
 
 PulseAudio runs on the same host, so no extra configuration is needed.  
@@ -52,47 +89,17 @@ PulseAudio runs on the same host, so no extra configuration is needed.
 # optional: override only if your socket is in a non-standard location
 export PULSE_SERVER=unix:/run/user/$(id -u)/pulse/native
 
-VK_TOKEN=your_token mcpo --port 8001 -- python music_mcp.py
+VK_TOKEN=your_token mcpo --host 0.0.0.0 --port 8001 -- python music-mcp/music_mcp.py
 ```
 
 The OpenAPI-compatible endpoint is available at `http://localhost:8001`.
+Note: mcpo ≥ 0.0.22 listens on `127.0.0.1` unless `--host` is given.
 
----
+### Other PulseAudio setups (Docker)
 
-### Run in Docker
-
-The container plays audio through the **host** PulseAudio daemon.  
-Set `PULSE_SERVER` in `.env` to point to your PulseAudio instance and mount any required sockets yourself.
-
-**Linux (Unix socket)**
-
-```
-PULSE_SERVER=unix:/tmp/pulse-native
-```
-
-Mount the host socket into the container by extending `docker-compose.yml` with an extra volume, e.g.:
-```yaml
-volumes:
-  - /run/user/1000/pulse/native:/tmp/pulse-native:ro
-```
-
-**Linux (TCP)**
-
-```
-PULSE_SERVER=localhost:4713
-```
-Make sure to enable TCP in PulseAudio in `/etc/pulse/default.pa`
-
-**Windows / macOS (TCP)**
-
-Enable TCP in PulseAudio and set:
-```
-PULSE_SERVER=tcp:host.docker.internal:4713
-```
-
-```bash
-docker compose up --build -d music-mcp
-```
+The compose file mounts the host's `PULSE_DIR` and sets `PULSE_SERVER=unix:/tmp/pulse/native`
+inside the container. For a TCP PulseAudio instead, override `PULSE_SERVER` for the service, e.g.
+`tcp:host.docker.internal:4713` (enable `module-native-protocol-tcp` on the host).
 
 ---
 
@@ -100,8 +107,12 @@ docker compose up --build -d music-mcp
 
 | `MODE` | Behaviour |
 |---|---|
-| `stream` | Decrypt and pipe HLS segments directly to PulseAudio in real time |
+| `stream` | Pipe audio pieces directly to PulseAudio in real time |
 | `file` | Download and convert the full track to MP3 in `TEMP_DIR`, then play |
+
+VK returns either an HLS playlist (`index.m3u8`, AES-128 segments) or, since 2026, often a direct
+`.mp3` URL. Both are handled: a direct MP3 is fetched in HTTP Range pieces of `MP3_CHUNK_BYTES`,
+so pause / resume / skip work the same way as with HLS segments. ffmpeg detects the format itself.
 
 ## Environment variables
 
@@ -109,10 +120,30 @@ See [`.env.example`](.env.example) for all options.
 
 | Variable | Default | Description |
 |---|---|---|
-| `VK_TOKEN` | — | VK API token (required) |
-| `PULSE_SERVER` | `unix:$XDG_RUNTIME_DIR/pulse/native` | PulseAudio server address |
+| `VK_TOKEN` | — | VK API token (optional with the `auth` service — it writes `.vk_token`) |
+| `PULSE_SERVER` | `unix:$XDG_RUNTIME_DIR/pulse/native` | PulseAudio server address (Docker: set by compose) |
+| `PULSE_DIR` | `/run/user/1000/pulse` | Host PulseAudio runtime dir mounted into containers |
+| `BIND_ADDR` | `0.0.0.0` | Host address Docker publishes the `auth` / `music-mcp` ports on |
 | `MODE` | `stream` | Playback mode: `stream` or `file` |
 | `TEMP_DIR` | `/tmp/music-mcp` | Temp dir for downloaded files (`file` mode) |
+| `MP3_CHUNK_BYTES` | `262144` | HTTP Range piece size for direct MP3 URLs |
+
+### VK endpoints
+
+All VK addresses are configurable (used by `auth` and `music-mcp`); defaults are the vk.ru domain.
+
+| Variable | Default |
+|---|---|
+| `VK_WEB_URL` | `https://vk.ru` |
+| `VK_OAUTH_URL` | `https://oauth.vk.ru/authorize` |
+| `VK_REDIRECT_URI` | `https://oauth.vk.ru/blank.html` |
+| `VK_API_URL` | `https://api.vk.ru/method` |
+| `VK_API_VERSION` | `5.131` |
+| `VK_APP_ID` | `6287487` (the vkhost.github.io app, has audio access) |
+| `VK_SCOPES` | `408861919` |
+
+Login/OAuth page and cookie detection accept both `*.vk.com` and `*.vk.ru`, so sessions created
+before the domain move keep working.
 
 ---
 
@@ -198,7 +229,11 @@ It handles VK login and keeps the token fresh automatically — no manual token 
 1. Open `http://your-host:8080/auth` in a browser.
 2. A headless Chromium streams the VK login page to your browser via WebSocket (remote desktop for a single tab). Log in once — handles password, 2FA, CAPTCHA.
 3. After login the browser session state (cookies) is saved to `playwright_state.json`.
-4. A background task silently navigates through VK OAuth every 6 hours, captures the new `access_token`, and writes it to `.vk_token`.
+4. A background task silently navigates through VK OAuth (`oauth.vk.ru` → VK ID `id.vk.ru`, clicks
+   "Continue as …" and, if shown, "Allow") every 6 hours, captures the new `access_token` from
+   `oauth.vk.ru/blank.html`, writes it to `.vk_token` and re-saves the session cookies.
+   If VK asks for a full login again (session expired), the refresh logs a warning and saves a
+   screenshot + HTML dump to `debug/` next to `playwright_state.json` — log in again at `/auth`.
 5. `music-mcp` hot-reloads the token from `.vk_token` on every API call — no restart needed.
 
 Both containers share a named Docker volume (`vk_data`) for `.vk_token` and `playwright_state.json`.
