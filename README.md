@@ -16,9 +16,8 @@ VK Audio player for LLM agents. The repository contains two services and a CLI:
 
 ## Quick start (Docker, recommended)
 
-Prerequisites: Docker with the compose plugin, and a PulseAudio-compatible sound server on the host
-for the user that owns `/run/user/1000` (PipeWire with `pipewire-pulse` works). On a headless
-server enable lingering so the sound server runs without a login: `sudo loginctl enable-linger <user>`.
+Prerequisites: Docker with the compose plugin and a sound server on the host
+(PipeWire or PulseAudio — see [Audio output](#audio-output)).
 
 ```bash
 git clone https://github.com/dmitrydvornichenko/vk-music-assistant.git
@@ -38,12 +37,46 @@ To control it in natural language, see the [CLI script](#cli-script) below.
 
 - Ports are published on `BIND_ADDR` (default `0.0.0.0`). Set it to a LAN address in `.env`
   to keep the services off other interfaces.
-- The whole PulseAudio runtime directory (`PULSE_DIR`, default `/run/user/1000/pulse`) is mounted
-  into `music-mcp` as `/tmp/pulse`, not the socket file: if Docker starts before the
-  sound server, a missing socket file would otherwise be replaced by an empty directory.
-  On systemd hosts it also helps to start Docker after the user manager:
-  `/etc/systemd/system/docker.service.d/10-wait-user-audio.conf` with
-  `[Unit]` `Wants=user@1000.service` / `After=user@1000.service`.
+
+## Audio output
+
+`music-mcp` plays through a PulseAudio-protocol server on the host (`paplay`). Compose mounts the
+host directory `PULSE_DIR` into the container as `/tmp/pulse` and connects to
+`DOCKER_PULSE_SERVER` (default `unix:/tmp/pulse/native`). Check on the host: `pactl info`.
+
+**Linux, PipeWire** (default on current Ubuntu/Fedora/Debian desktops — nothing to do there).
+On a server or minimal install:
+
+```bash
+sudo apt install pipewire pipewire-pulse wireplumber pulseaudio-utils
+systemctl --user enable --now pipewire pipewire-pulse wireplumber
+sudo loginctl enable-linger $USER      # headless: keep audio running without a login session
+pactl info | grep 'Server Name'        # → PulseAudio (on PipeWire …)
+```
+
+**Linux, PulseAudio**: works as is — same socket, `$XDG_RUNTIME_DIR/pulse/native`.
+If your user id isn't 1000, set `PULSE_DIR=/run/user/<uid>/pulse` in `.env`.
+
+**Windows — WSL2 + WSLg** (recommended, no extra software): WSLg ships a PulseAudio server for
+Windows audio. Run Docker Engine inside your WSL distro and set in `.env`:
+
+```
+PULSE_DIR=/mnt/wslg
+DOCKER_PULSE_SERVER=unix:/tmp/pulse/PulseServer
+```
+
+See Microsoft's [WSLg container sample](https://github.com/microsoft/wslg/blob/main/samples/container/Containers.md).
+
+**Windows without WSLg / macOS — PulseAudio over TCP**: on Windows install
+[pulseaudio-win32](https://pgaskin.net/pulseaudio-win32/) (installer, runs as a service), on macOS
+`brew install pulseaudio`. Enable `module-native-protocol-tcp` (allow your Docker network or use
+`auth-anonymous=1` on a trusted machine) and set `DOCKER_PULSE_SERVER=tcp:host.docker.internal:4713`.
+
+If the container started before the sound server, Docker may have created an empty *directory*
+in place of the socket: remove it, restart the sound server, then `docker compose restart music-mcp`.
+On systemd hosts you can order Docker after the user session:
+`/etc/systemd/system/docker.service.d/10-wait-user-audio.conf` →
+`[Unit]` `Wants=user@1000.service` `After=user@1000.service`.
 
 ## Troubleshooting
 
@@ -53,7 +86,7 @@ To control it in natural language, see the [CLI script](#cli-script) below.
 | `VK API error 5: User authorization failed` | Token expired and silent refresh failed — check `docker compose logs auth`; the screenshot/HTML in the `debug/` folder of the `vk_data` volume shows what VK displayed; log in again at `/auth`. |
 | `No segments for queued track` | You run a version before 1.0.0 — VK now returns direct MP3 links. |
 | `music-mcp` not reachable on port 8001 | mcpo ≥ 0.0.22 needs `--host 0.0.0.0` (set in `music-mcp/Dockerfile`). |
-| No sound / `paplay` errors | `pactl info` must work for the user in `PULSE_DIR`; `/run/user/1000/pulse/native` must be a socket, not a directory (remove the directory and restart the sound server, then the containers). |
+| No sound / `paplay` errors | See [Audio output](#audio-output): `pactl info` must work on the host and the socket must not be a directory. |
 
 # MCP server
 
@@ -90,24 +123,14 @@ cp .env.example .env
 pip install -r music-mcp/requirements.txt
 ```
 
-PulseAudio runs on the same host, so no extra configuration is needed.  
-`PULSE_SERVER` defaults to `unix:$XDG_RUNTIME_DIR/pulse/native` (i.e. `/run/user/1000/pulse/native`), which is the standard socket for the current user session.
+Audio goes to the local sound server (`PULSE_SERVER`, default `unix:$XDG_RUNTIME_DIR/pulse/native`).
 
 ```bash
-# optional: override only if your socket is in a non-standard location
-export PULSE_SERVER=unix:/run/user/$(id -u)/pulse/native
-
 VK_TOKEN=your_token mcpo --host 0.0.0.0 --port 8001 -- python music-mcp/music_mcp.py
 ```
 
 The OpenAPI-compatible endpoint is available at `http://localhost:8001`.
 Note: mcpo ≥ 0.0.22 listens on `127.0.0.1` unless `--host` is given.
-
-### Other PulseAudio setups (Docker)
-
-The compose file mounts the host's `PULSE_DIR` and sets `PULSE_SERVER=unix:/tmp/pulse/native`
-inside the container. For a TCP PulseAudio instead, override `PULSE_SERVER` for the service, e.g.
-`tcp:host.docker.internal:4713` (enable `module-native-protocol-tcp` on the host).
 
 ---
 
@@ -129,8 +152,9 @@ See [`.env.example`](.env.example) for all options.
 | Variable | Default | Description |
 |---|---|---|
 | `VK_TOKEN` | — | VK API token (optional with the `auth` service — it writes `.vk_token`) |
-| `PULSE_SERVER` | `unix:$XDG_RUNTIME_DIR/pulse/native` | PulseAudio server address (Docker: set by compose) |
-| `PULSE_DIR` | `/run/user/1000/pulse` | Host PulseAudio runtime dir mounted into containers |
+| `PULSE_SERVER` | `unix:$XDG_RUNTIME_DIR/pulse/native` | Sound server address for a local (non-Docker) run |
+| `PULSE_DIR` | `/run/user/1000/pulse` | Host directory with the sound server socket, mounted as `/tmp/pulse` |
+| `DOCKER_PULSE_SERVER` | `unix:/tmp/pulse/native` | Sound server address inside the containers (see [Audio output](#audio-output)) |
 | `BIND_ADDR` | `0.0.0.0` | Host address Docker publishes the `auth` / `music-mcp` ports on |
 | `MODE` | `stream` | Playback mode: `stream` or `file` |
 | `TEMP_DIR` | `/tmp/music-mcp` | Temp dir for downloaded files (`file` mode) |
