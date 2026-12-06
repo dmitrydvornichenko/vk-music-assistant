@@ -10,7 +10,7 @@ First auth (one time):
      mouse / keyboard input back to Chromium — effectively a lightweight remote desktop
      for a single browser tab.
   4. User logs in (handles 2FA, CAPTCHA, etc.) through this remote browser.
-  5. When VK redirects to oauth.vk.com/blank.html#access_token=..., the server:
+  5. When VK redirects to oauth.vk.ru/blank.html#access_token=..., the server:
        - Extracts the access_token.
        - Saves the full browser session state (cookies, localStorage) to STATE_FILE.
        - Writes the token to TOKEN_FILE and patches VK_TOKEN in ENV_FILE.
@@ -43,6 +43,7 @@ import random
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import web
@@ -66,10 +67,16 @@ PORT             = int(os.environ.get("AUTH_PORT", "8080"))
 # Remote-browser viewport — must match the canvas dimensions in AUTH_HTML
 VIEWPORT = {"width": 1280, "height": 800}
 
+# VK endpoints — VK moved to the vk.ru domain in 2026 (vk.ru, oauth.vk.ru, id.vk.ru,
+# api.vk.ru). All overridable via .env in case VK moves things again.
+VK_WEB_URL     = os.environ.get("VK_WEB_URL",      "https://vk.ru").rstrip("/")
+VK_OAUTH_URL   = os.environ.get("VK_OAUTH_URL",    "https://oauth.vk.ru/authorize")
+REDIRECT_URI   = os.environ.get("VK_REDIRECT_URI", "https://oauth.vk.ru/blank.html")
+VK_API_VERSION = os.environ.get("VK_API_VERSION",  "5.131")
+
 # Same app_id and scope bitmask as vkhost.github.io — known to have audio access.
-VK_APP_ID    = "6287487"
-REDIRECT_URI = "https://oauth.vk.com/blank.html"
-SCOPES       = "408861919"
+VK_APP_ID    = os.environ.get("VK_APP_ID", "6287487")
+SCOPES       = os.environ.get("VK_SCOPES", "408861919")
 
 # ── Module-level mutable state ────────────────────────────────────────────────
 
@@ -83,15 +90,57 @@ _last_refresh_ts: float = 0.0  # epoch of last successful refresh
 def _oauth_url() -> str:
     """Build VK OAuth implicit-flow URL. Always uses revoke=1."""
     return (
-        "https://oauth.vk.com/authorize"
+        f"{VK_OAUTH_URL}"
         f"?client_id={VK_APP_ID}"
         "&display=page"
         f"&redirect_uri={REDIRECT_URI}"
         f"&scope={SCOPES}"
         "&response_type=token"
         "&revoke=1"
-        "&v=5.131"
+        f"&v={VK_API_VERSION}"
     )
+
+
+# Detection only (not links we open): VK's OAuth goes through the VK ID frontend
+# (id.vk.ru) and old sessions may still carry vk.com cookies, so recognise both
+# domains plus whatever hosts are configured above.
+VK_OAUTH_HOSTS = tuple({
+    "oauth.vk.com", "oauth.vk.ru", "id.vk.com", "id.vk.ru",
+    urlparse(VK_OAUTH_URL).hostname or "", urlparse(REDIRECT_URI).hostname or "",
+} - {""})
+VK_COOKIE_URLS = sorted({"https://vk.com", "https://vk.ru", VK_WEB_URL})
+CONTINUE_RE    = re.compile(r"Продолжить как|Continue as", re.I)
+ALLOW_RE       = re.compile(r"^\s*(Разрешить|Allow)\s*$", re.I)
+
+
+def _is_oauth_page(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return host in VK_OAUTH_HOSTS
+
+
+def _is_login_url(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return host in ("login.vk.com", "login.vk.ru") or "/login" in url or "act=login" in url
+
+
+async def _has_vk_session(context) -> bool:
+    """remixsid lives on .vk.com on old sessions and on .vk.ru after the move."""
+    cookies = await context.cookies(VK_COOKIE_URLS)
+    return any(c["name"] == "remixsid" and c.get("value", "") for c in cookies)
+
+
+async def _click_allow_if_shown(page) -> bool:
+    """VK ID may show a separate consent screen after 'Continue as'."""
+    try:
+        btn = page.get_by_role("button", name=ALLOW_RE).first
+        if await btn.is_visible():
+            await asyncio.sleep(0.5 + random.random())
+            await btn.click()
+            log.info("Clicked VK consent ('Allow') button")
+            return True
+    except Exception as e:
+        log.debug("Allow button check failed: %s", e)
+    return False
 
 
 def _parse_token_url(url: str):
@@ -170,12 +219,34 @@ async def _handle_input(page, data: dict) -> None:
 
 # ── Silent token refresh ──────────────────────────────────────────────────────
 
+async def _dump_debug_state(page, label: str) -> None:
+    """Save a screenshot + HTML snapshot for debugging an unexpected login page.
+
+    VK changes its login/OAuth frontend without notice (hashed CSS classes get
+    renamed, flows get restructured). When a selector stops matching or a redirect
+    goes somewhere unexpected, capturing what the page actually looked like at that
+    moment beats guessing from server logs alone. Dumps go next to STATE_FILE (a
+    persisted volume) so they survive container restarts.
+    """
+    try:
+        debug_dir = STATE_FILE.parent / "debug"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        png_path = debug_dir / f"{ts}_{label}.png"
+        html_path = debug_dir / f"{ts}_{label}.html"
+        await page.screenshot(path=str(png_path))
+        html_path.write_text(await page.content())
+        log.info("Debug dump saved: %s / %s (url=%s)", png_path, html_path, page.url)
+    except Exception as e:
+        log.debug("Failed to save debug dump: %s", e)
+
+
 async def _silent_refresh() -> tuple | None:
     """
     Open a throwaway Chromium context with the saved session state and refresh token.
 
     Steps:
-      1. Navigate to vk.com and wait for redirect to default page (feed or other)
+      1. Navigate to VK_WEB_URL (vk.ru) and wait for redirect to default page (feed or other)
       2. If redirected to login page ("Вконтакте Добро пожаловать"), log warning and abort
       3. Navigate to OAuth URL (always with revoke=1)
       4. Wait for "Continue as ..." button to appear (timeout 1 min)
@@ -202,23 +273,18 @@ async def _silent_refresh() -> tuple | None:
     )
     page = await context.new_page()
     try:
-        # Step 1: Navigate to vk.com and check if logged in
+        # Step 1: Navigate to VK_WEB_URL and check if logged in
         log.info("Silent refresh: checking VK session...")
-        await page.goto("https://vk.com", wait_until="domcontentloaded", timeout=30_000)
+        await page.goto(VK_WEB_URL, wait_until="domcontentloaded", timeout=30_000)
 
         # Check if we're on login page
         cur_url = page.url
-        if "login.vk.com" in cur_url or "/login" in cur_url or "act=login" in cur_url:
+        if _is_login_url(cur_url):
             log.warning("Silent refresh: VK session expired (login page) — re-auth required at /auth")
             return None
 
-        # Verify we have remixsid cookie (logged in)
-        vk_cookies = await context.cookies(["https://vk.com"])
-        has_session = any(
-            c["name"] == "remixsid" and c.get("value", "")
-            for c in vk_cookies
-        )
-        if not has_session:
+        # Verify we have remixsid cookie (logged in) — on vk.com or vk.ru
+        if not await _has_vk_session(context):
             log.warning("Silent refresh: No remixsid cookie — re-auth required at /auth")
             return None
 
@@ -226,32 +292,76 @@ async def _silent_refresh() -> tuple | None:
         await asyncio.sleep(1 + random.random())  # Random 1-2s delay to avoid detection
 
         # Step 3: Navigate to OAuth URL (always revoke=1)
-        await page.goto(_oauth_url(), wait_until="domcontentloaded", timeout=15_000)
-
-        # Step 4: Wait for "Continue as ..." button
-        log.info("Silent refresh: waiting for 'Continue as' button...")
         try:
-            await page.wait_for_selector(".vkc__LoginConnectOrPhone__connectButton", timeout=60_000)
+            await page.goto(_oauth_url(), wait_until="domcontentloaded", timeout=15_000)
         except Exception as e:
-            log.warning("Silent refresh: 'Continue as' button not found within 60s: %s", e)
+            # VK's SPA sometimes client-side-redirects away (observed: straight to
+            # vk.com/feed) before this navigation settles. That's a real failure mode,
+            # not noise — dump state so we can see what triggered it instead of just
+            # logging a Playwright stack trace.
+            log.warning("Silent refresh: OAuth navigation interrupted (url=%s): %s", page.url, e)
+            await _dump_debug_state(page, "oauth_nav_interrupted")
+            return None
+
+        # A still-valid grant may redirect straight to blank.html with a token.
+        result = _parse_token_url(page.url)
+        if result:
+            log.info("Silent refresh: token returned without confirmation")
+            return result
+
+        if not _is_oauth_page(page.url):
+            log.warning("Silent refresh: expected OAuth page but landed on %s", page.url)
+            await _dump_debug_state(page, "unexpected_redirect")
+            return None
+
+        # Step 4: Wait for "Continue as ..." button.
+        # VK has rewritten its login UI at least twice (old "vkc__" CSS-module classes,
+        # then a "vkui" component library with its own hashed classes) — hardcoding a
+        # class name breaks every time VK ships a new frontend build. data-test-id is
+        # VK's own stable hook for this exact button, so prefer it; keep the old class
+        # and a text-based locator as fallbacks in case that changes again too.
+        log.info("Silent refresh: waiting for 'Continue as' button...")
+        # One combined locator instead of sequential 20 s waits per selector.
+        button = (
+            page.locator('[data-test-id="continue-as-button"], .vkc__LoginConnectOrPhone__connectButton')
+            .or_(page.get_by_role("button", name=CONTINUE_RE))
+            .or_(page.get_by_text(CONTINUE_RE))
+            .first
+        )
+        try:
+            await button.wait_for(state="visible", timeout=30_000)
+        except Exception:
+            # VK may have redirected with a token while we waited.
+            result = _parse_token_url(page.url)
+            if result:
+                return result
+            log.warning(
+                "Silent refresh: 'Continue as' button not found within timeout (url=%s)",
+                page.url,
+            )
+            await _dump_debug_state(page, "button_not_found")
             return None
 
         # Step 5: Click button after random 1-2 second delay
-        delay = 1 + random.random()
-        log.debug("Silent refresh: clicking button after %.2fs delay", delay)
-        await asyncio.sleep(delay)
-        await page.click(".vkc__LoginConnectOrPhone__connectButton")
+        await asyncio.sleep(1 + random.random())
+        await button.click()
 
-        # Step 6: Wait for redirect to blank.html and extract token
+        # Step 6: Wait for redirect to blank.html (oauth.vk.com or oauth.vk.ru),
+        # clicking a VK ID consent screen if one shows up.
         log.info("Silent refresh: waiting for redirect to blank.html...")
-        for i in range(150):  # 15 seconds timeout
+        for i in range(300):  # 30 seconds timeout
             await asyncio.sleep(0.1)
             result = _parse_token_url(page.url)
             if result:
                 log.info("Silent refresh: token extracted successfully")
+                # Persist rotated cookies so the session doesn't age out.
+                await context.storage_state(path=str(STATE_FILE))
                 return result
+            if i % 10 == 9:
+                await _click_allow_if_shown(page)
 
         log.warning("Silent refresh: timed out waiting for blank.html redirect")
+        await _dump_debug_state(page, "no_token_redirect")
         return None
     finally:
         await page.close()
@@ -373,32 +483,20 @@ async def _run_auth_session(ws: web.WebSocketResponse) -> None:
         page.on("console", lambda msg: log.info("[browser %s] %s", msg.type, msg.text))
         page.on("pageerror", lambda err: log.warning("[browser error] %s", err))
 
+        # Log 403s: VK often returns 403 when requests come from datacenter/VPN IP (the host
+        # running this container), not from the client that opened /auth.
+        def _log_failed_response(response):
+            if response.status == 403:
+                log.warning("[browser 403] %s %s", response.request.method, response.url)
+
+        page.on("response", _log_failed_response)
+
         await ws.send_json({"type": "status", "message": "Opening VK login page…"})
 
-        # Step 1: Navigate to vk.com and wait for user to log in
-        await page.goto("https://vk.com", wait_until="domcontentloaded", timeout=30_000)
-
-        # Wait for remixsid cookie (user is logged in)
+        # Navigate to VK_WEB_URL — on a fresh machine this shows the login form.
+        # sender/reader must already be running so the user can see and interact with the page.
+        await page.goto(VK_WEB_URL, wait_until="domcontentloaded", timeout=30_000)
         log.info("Interactive auth: waiting for user to log in...")
-        while not done.is_set() and not ws.closed:
-            vk_cookies = await context.cookies(["https://vk.com"])
-            has_session = any(
-                c["name"] == "remixsid" and c.get("value", "")
-                for c in vk_cookies
-            )
-            if has_session:
-                log.info("Interactive auth: user logged in")
-                await ws.send_json({"type": "status", "message": "Logged in! Redirecting to OAuth…"})
-                # Random 1-2s delay to avoid detection
-                delay = 1 + random.random()
-                await asyncio.sleep(delay)
-                break
-            await asyncio.sleep(0.5)
-
-        if not done.is_set() and not ws.closed:
-            # Step 2: Navigate to OAuth URL (always revoke=1)
-            await ws.send_json({"type": "status", "message": "Please click the button to authorize…"})
-            await page.goto(_oauth_url(), wait_until="domcontentloaded", timeout=15_000)
 
         # ── Sender task ───────────────────────────────────────────────────────
 
@@ -443,12 +541,32 @@ async def _run_auth_session(ws: web.WebSocketResponse) -> None:
                     break
             done.set()
 
-        sender_t = asyncio.create_task(sender())
-        reader_t = asyncio.create_task(reader())
+        # ── Login monitor task ────────────────────────────────────────────────
+        # Runs in parallel with sender/reader so the user can see the page
+        # and type credentials while we wait for the remixsid cookie to appear.
+        async def login_monitor() -> None:
+            while not done.is_set() and not ws.closed:
+                if await _has_vk_session(context):
+                    log.info("Interactive auth: user logged in")
+                    await ws.send_json({"type": "status", "message": "Logged in! Redirecting to OAuth…"})
+                    delay = 1 + random.random()
+                    await asyncio.sleep(delay)
+                    if not done.is_set() and not ws.closed:
+                        await ws.send_json({"type": "status", "message": "Please click the button to authorize…"})
+                        await page.goto(_oauth_url(), wait_until="domcontentloaded", timeout=15_000)
+                    return
+                await asyncio.sleep(0.5)
+
+        monitor_t = asyncio.create_task(login_monitor())
+        sender_t  = asyncio.create_task(sender())
+        reader_t  = asyncio.create_task(reader())
+        # monitor_t excluded: it completes after goto(oauth_url) and must not
+        # trigger early teardown — only sender (token found) or reader (ws closed) should.
         await asyncio.wait([sender_t, reader_t], return_when=asyncio.FIRST_COMPLETED)
         sender_t.cancel()
         reader_t.cancel()
-        await asyncio.gather(sender_t, reader_t, return_exceptions=True)
+        monitor_t.cancel()
+        await asyncio.gather(sender_t, reader_t, monitor_t, return_exceptions=True)
 
     except Exception:
         log.exception("Auth session error")

@@ -8,16 +8,18 @@ services:
     env_file: .env
     environment:
       TOKEN_FILE: /data/.vk_token
+      PULSE_SERVER: unix:/tmp/pulse/native
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - vk_data:/data
-      # Mount host PulseAudio socket — adjust the host path to match your setup:
-      #   Linux default:  /run/user/1000/pulse/native
-      #   custom:         set PULSE_SOCKET_PATH in .env
-      - ${PULSE_SOCKET_PATH:-/run/user/1000/pulse/native}:/tmp/pulse-native:ro
+      # Host PulseAudio runtime directory (not the socket file: if Docker starts before the
+      # sound server, a missing socket file would be replaced by an empty directory).
+      #   Linux default:  /run/user/1000/pulse
+      #   custom:         set PULSE_DIR in .env
+      - ${PULSE_DIR:-/run/user/1000/pulse}:/tmp/pulse:ro
     ports:
-      - "${MCP_PORT:-8001}:8001"
+      - "${BIND_ADDR:-0.0.0.0}:${MCP_PORT:-8001}:8001"
 
   # ── Auth server (remote-browser VK login + token auto-refresh) ────────────
   auth:
@@ -34,7 +36,7 @@ services:
     volumes:
       - vk_data:/data
     ports:
-      - "${AUTH_PORT:-8080}:8080"
+      - "${BIND_ADDR:-0.0.0.0}:${AUTH_PORT:-8080}:8080"
 
 # Shared named volume: auth writes .vk_token + playwright_state.json here;
 # music-mcp reads .vk_token via hot-reload whenever it changes.

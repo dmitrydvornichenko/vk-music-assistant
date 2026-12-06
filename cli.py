@@ -58,13 +58,23 @@ Always pass access_key to play_music when search returned it.
 Prefer results where main_artists matches the requested artist.
 CRITICAL: search_tracks does NOT play music — you MUST call play_music afterwards.
 
-## Playing an album
+## Playing an album or playlist
 
-ALBUM request (альбом, album) → search_album(artist + album name).
-From the first matching result extract owner_id, album_id and access_key, \
-then call play_album(owner_id, album_id, access_key).
-Do NOT pass individual tracks to play_music for albums — use play_album instead.
+ALBUM or PLAYLIST request (альбом/плейлист, album/playlist) → search_album(artist + name). \
+It returns two separate lists: "albums" (official releases) and "playlists" (user-created).
+Do NOT pass individual tracks to play_music for albums/playlists — use play_album instead.
 Add shuffle=True if the user wants shuffled playback.
+
+Picking which result to play:
+- If the user asked for a "playlist" (плейлист) explicitly: ignore "albums" completely, \
+pick the best-matching entry from "playlists" only.
+- Otherwise (album request, or unspecified): if "albums" has a clear match (doesn't have \
+to be word-for-word, just clearly the right release), play that. Only if "albums" has no \
+good match, fall back to the best-matching entry in "playlists".
+
+Then take owner_id, album_id and access_key from the chosen entry and call \
+play_album(owner_id, album_id, access_key). Do not call search_album again to fetch \
+tracks — play_album fetches them itself.
 
 ## Playing a user's music library
 

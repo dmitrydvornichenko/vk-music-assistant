@@ -74,6 +74,12 @@ _pulse_default = "unix:{}/pulse/native".format(
 )
 PULSE_SERVER = os.environ.get("PULSE_SERVER", _pulse_default)
 MODE = os.environ.get("MODE", "stream").lower()
+
+# VK API endpoint — VK moved to the vk.ru domain in 2026 (api.vk.ru).
+VK_API_URL = os.environ.get("VK_API_URL", "https://api.vk.ru/method").rstrip("/")
+VK_API_VERSION = os.environ.get("VK_API_VERSION", "5.131")
+# Size of one HTTP Range piece when VK returns a direct .mp3 instead of HLS.
+MP3_CHUNK_BYTES = int(os.environ.get("MP3_CHUNK_BYTES", str(256 * 1024)))
 TEMP_DIR = os.environ.get("TEMP_DIR", "/tmp/music-mcp")
 
 os.makedirs(TEMP_DIR, exist_ok=True)
@@ -171,6 +177,11 @@ def _get_track_chunks(track):
     url = getattr(track, "url", None) or (track.get("url") if isinstance(track, dict) else None)
     if not url:
         raise ValueError("Track has no url")
+    # VK (2026) often returns a direct .mp3 URL instead of an HLS playlist.
+    from urllib.parse import urlparse
+    if urlparse(url).path.lower().endswith(".mp3"):
+        return _direct_mp3_chunks(url, track)
+
     urldir = os.path.dirname(url)
     playlist = req.get(url).text
 
@@ -222,6 +233,32 @@ def _get_track_chunks(track):
     return chunks
 
 
+def _direct_mp3_chunks(url: str, track) -> list:
+    """Split a plain MP3 URL into HTTP Range "segments" so pause/resume/skip
+    keep working the same way as with HLS chunks. ffmpeg resyncs on MP3 frames,
+    so a range starting mid-frame is fine."""
+    import requests as req
+    duration = 0.0
+    if isinstance(track, dict):
+        duration = float(track.get("duration") or 0)
+    size = 0
+    try:
+        h = req.head(url, allow_redirects=True, timeout=10)
+        size = int(h.headers.get("Content-Length") or 0)
+    except Exception as e:
+        log.warning("HEAD for mp3 failed, falling back to single chunk: %s", e)
+    base = {"file_url": url, "key_method": "NONE", "key_url": None, "key": None, "file": "track.mp3"}
+    if not size:
+        return [dict(base, extinf=duration)]
+    chunks = []
+    for start in range(0, size, MP3_CHUNK_BYTES):
+        end = min(size, start + MP3_CHUNK_BYTES) - 1
+        part = (end - start + 1) / size
+        chunks.append(dict(base, range=(start, end), extinf=duration * part))
+    log.debug("Direct mp3: %d range chunks, %d bytes, %.1fs", len(chunks), size, duration)
+    return chunks
+
+
 def _decrypt_chunk(chunk, retries: int = 4, backoff: float = 1.5) -> bytes:
     from urllib.error import URLError
     url = chunk["file_url"]
@@ -244,7 +281,10 @@ def _decrypt_chunk(chunk, retries: int = 4, backoff: float = 1.5) -> bytes:
                 cipher = AES.new(key, AES.MODE_CBC, iv=iv)
                 return unpad(cipher.decrypt(ciphered_data), AES.block_size)
             import requests as req
-            resp = req.get(url, timeout=15)
+            headers = {}
+            if chunk.get("range"):
+                headers["Range"] = "bytes=%d-%d" % tuple(chunk["range"])
+            resp = req.get(url, headers=headers, timeout=15)
             resp.raise_for_status()
             return resp.content
         except Exception as e:
@@ -259,7 +299,7 @@ def _download_and_save_mp3(output_path: str, chunks: list):
     os.close(fd)
     try:
         ffmpeg_proc = subprocess.Popen(
-            ["ffmpeg", "-y", "-f", "mpegts", "-i", "pipe:0", "-f", "mp3", "-c:a", "libmp3lame", "-q:a", "2", temp_path],
+            ["ffmpeg", "-y", "-i", "pipe:0", "-f", "mp3", "-c:a", "libmp3lame", "-q:a", "2", temp_path],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -304,11 +344,11 @@ def _vk_call(method: str, params: dict) -> dict:
 
     _reload_token_if_changed()
 
-    base = f"https://api.vk.com/method/{method}"
+    base = f"{VK_API_URL}/{method}"
     req_params = dict(params or {})
     if VK_TOKEN:
         req_params["access_token"] = VK_TOKEN
-    req_params.setdefault("v", "5.131")
+    req_params.setdefault("v", VK_API_VERSION)
     # Many audio endpoints accept extended=1 to include extra data
     if "extended" not in req_params:
         req_params["extended"] = 1
@@ -505,7 +545,7 @@ def _stream_music_thread(chunks: list, duration: float = 0.0):
         log.info("Streaming %d segments via ffmpeg/paplay...", len(chunks))
 
         ffmpeg_proc = subprocess.Popen(
-            ["ffmpeg", "-f", "mpegts", "-i", "pipe:0",
+            ["ffmpeg", "-i", "pipe:0",
              "-f", "s16le", "-ar", "44100", "-ac", "2", "pipe:1"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -699,46 +739,73 @@ def play_music(tracks: list) -> dict:
 @mcp.tool()
 def search_album(query: str) -> dict:
     """
-    Search for an album (by album title and/or artist) and return its tracks.
+    Search VK for albums and user playlists matching a title and/or artist.
+
+    Returns up to 20 official albums and up to 20 user-created playlists, split into
+    two separate lists so the caller can apply the right priority:
+
+      - "albums": official artist/label releases.
+      - "playlists": playlists assembled by VK users — often the only place a
+        non-official "album" actually exists, since VK doesn't index those as albums.
+
+    Each entry has "title", "owner_id", "album_id", "access_key" (may be empty) and
+    "track_count". Pass owner_id/album_id/access_key straight to play_album to start
+    playback — do not call this again to fetch tracks, play_album fetches them itself.
+
+    Picking logic:
+      - Default (user asked for an "album"): if "albums" has a clear match (not
+        necessarily exact wording, but clearly the right release), play that one.
+        Only if "albums" has no good match, fall back to the best match in "playlists".
+      - If the user explicitly asked for a "playlist" (плейлист) rather than an
+        "album" (альбом): ignore "albums" entirely and pick straight from "playlists".
     """
     q = (query or "").strip()
     if not q:
         return {"error": "No query specified"}
     try:
-        resp = _vk_call("audio.searchAlbums", {"q": q, "count": 5, "offset": 0})
-        albums = resp.get("items", [])
-        results = []
-        for album in albums:
-            owner = album.get("owner_id")
-            album_id = album.get("id") or album.get("playlist_id")
-            title = album.get("title")
-            if not owner or not album_id:
+        # Step 1: catalog.getAudioSearch only returns a stub with a "section_id" —
+        # the actual results (tracks/playlists/albums/artists) are fetched separately.
+        search_resp = _vk_call("catalog.getAudioSearch", {"query": q, "count": 20})
+        catalog = search_resp.get("catalog") or {}
+        section_id = catalog.get("default_section")
+        if not section_id:
+            sections = catalog.get("sections", [])
+            section_id = sections[0]["id"] if sections else None
+        if not section_id:
+            return {"status": "ok", "albums": [], "playlists": []}
+
+        # Step 2: fetch the section body. response.playlists is a flat list covering
+        # every playlist/album block referenced anywhere in this section. VK tells
+        # official releases apart from user playlists via "album_type":
+        #   "main_only" / "main_feat" -> official artist album
+        #   "playlist"                -> user-created playlist
+        section_resp = _vk_call("catalog.getSection", {"section_id": section_id})
+        all_playlists = section_resp.get("playlists", [])
+
+        def _fmt(p: dict) -> dict:
+            main_artists = [a["name"] for a in p.get("main_artists", []) if a.get("name")]
+            entry = {
+                "title": p.get("title"),
+                "owner_id": p.get("owner_id"),
+                "album_id": p.get("id"),
+                "access_key": p.get("access_key", ""),
+                "track_count": p.get("count"),
+            }
+            if main_artists:
+                entry["main_artists"] = main_artists
+            return entry
+
+        albums, playlists = [], []
+        for p in all_playlists:
+            if p.get("owner_id") is None or not p.get("id"):
                 continue
-            # fetch tracks in album
-            try:
-                tracks_resp = _vk_call("audio.get", {"owner_id": owner, "album_id": album_id, "count": 500})
-                tracks = tracks_resp.get("items", [])
-            except Exception as e:
-                tracks = []
-                log.warning("Failed to fetch album tracks %s/%s: %s", owner, album_id, e)
-            results.append({
-                "album_title": title,
-                "owner_id": owner,
-                "album_id": album_id,
-                "access_key": album.get("access_key", ""),
-                "tracks": [
-                    {
-                        "artist": t.get("artist"),
-                        "title": t.get("title"),
-                        "duration": t.get("duration"),
-                        "track_id": t.get("id"),
-                        "owner_id": t.get("owner_id"),
-                        # 'url': t.get("url"),  # commented out: URL is retrieved only by play_music
-                    }
-                    for t in tracks
-                ],
-            })
-        return {"status": "ok", "albums": results}
+            album_type = p.get("album_type")
+            if album_type in ("main_only", "main_feat"):
+                albums.append(_fmt(p))
+            elif album_type == "playlist":
+                playlists.append(_fmt(p))
+
+        return {"status": "ok", "albums": albums[:20], "playlists": playlists[:20]}
     except Exception as e:
         log.exception("search_album error: %s", e)
         return {"error": str(e)}
@@ -781,6 +848,7 @@ def music_health() -> dict:
     Returns:
         Dict with status, whether VK token is set, and current playback mode.
     """
+    _reload_token_if_changed()
     result = {
         "status": "ok",
         "vk_token_set": bool(VK_TOKEN),
@@ -995,6 +1063,7 @@ def whoami() -> dict:
     Returns:
         Dict with id, first_name, last_name, and profile photo URL.
     """
+    _reload_token_if_changed()
     if not VK_TOKEN:
         return {"error": "VK_TOKEN is not set"}
     user = _fetch_vk_user()
@@ -1084,6 +1153,7 @@ def play_user_audio(owner_id: int = 0, shuffle: bool = False, count: int = 1000)
         shuffle: Randomise track order before queuing (default False).
         count: Maximum number of tracks to fetch (default 1000).
     """
+    _reload_token_if_changed()
     if not VK_TOKEN:
         return {"error": "VK_TOKEN is not set"}
 
