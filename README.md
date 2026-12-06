@@ -9,6 +9,10 @@ Voice assistant + VK Audio player. The repository contains:
 | `auth` | VK login through a remote headless browser, automatic token refresh | no |
 | `music-mcp` | MCP server (via mcpo, HTTP/OpenAPI) — search and play VK Audio | no |
 | `stt`, `tts`, `text_preprocessor`, `controller` | Voice assistant: wake word → STT → LLM with tool calls → TTS | yes |
+| `cli.py` (not a service) | Command-line client: an LLM with tool calls drives `music-mcp` | no |
+
+> The voice stack lives on this branch (`v0.0.6`). The `main` branch / release 1.0.0 contains
+> only `auth`, `music-mcp` and `cli.py`.
 
 > VK moved to the **vk.ru** domain in 2026 (`vk.ru`, `oauth.vk.ru`, `id.vk.ru`, `api.vk.ru`) and
 > switched login to **VK ID**. Since 1.0.0 all VK endpoints are configurable in `.env`
