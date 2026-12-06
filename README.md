@@ -121,20 +121,15 @@ pactl info | grep 'Server Name'        # → PulseAudio (on PipeWire …)
 **Linux, PulseAudio**: works as is — same socket, `$XDG_RUNTIME_DIR/pulse/native`.
 If your user id isn't 1000, set `PULSE_DIR=/run/user/<uid>/pulse` in `.env`.
 
-**Windows — WSL2 + WSLg** (recommended, no extra software): WSLg ships a PulseAudio server for
-Windows audio. Run Docker Engine inside your WSL distro and set in `.env`:
+**Windows / macOS** — any of these:
 
-```
-PULSE_DIR=/mnt/wslg
-DOCKER_PULSE_SERVER=unix:/tmp/pulse/PulseServer
-```
-
-See Microsoft's [WSLg container sample](https://github.com/microsoft/wslg/blob/main/samples/container/Containers.md).
-
-**Windows without WSLg / macOS — PulseAudio over TCP**: on Windows install
-[pulseaudio-win32](https://pgaskin.net/pulseaudio-win32/) (installer, runs as a service), on macOS
-`brew install pulseaudio`. Enable `module-native-protocol-tcp` (allow your Docker network or use
-`auth-anonymous=1` on a trusted machine) and set `DOCKER_PULSE_SERVER=tcp:host.docker.internal:4713`.
+- [pulseaudio-win32](https://pgaskin.net/pulseaudio-win32/) (Windows): download the installer and run
+  it, PulseAudio runs as a service. macOS: `brew install pulseaudio`. Enable
+  `module-native-protocol-tcp` (allow your Docker network or `auth-anonymous=1` on a trusted machine)
+  and set `DOCKER_PULSE_SERVER=tcp:host.docker.internal:4713` in `.env`.
+- WSL2 with WSLg (Windows, if you already run Docker inside WSL): WSLg has a built-in PulseAudio
+  server. Set `PULSE_DIR=/mnt/wslg` and `DOCKER_PULSE_SERVER=unix:/tmp/pulse/PulseServer` in `.env`
+  ([details](https://github.com/microsoft/wslg/blob/main/samples/container/Containers.md)).
 
 If the container started before the sound server, Docker may have created an empty *directory*
 in place of the socket: remove it, restart the sound server, then `docker compose restart music-mcp`.
