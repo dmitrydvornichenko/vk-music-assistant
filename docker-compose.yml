@@ -124,7 +124,7 @@ services:
       - COMMAND_THRESHOLD=0.10
       - SOUNDS_DIR=/app/sounds
       - WEBUI_DB_PATH=/app/webui_data/webui.db
-      - VOICE_USER_ID=ec3ddb7c-ea1e-4672-a94d-7c92c9eab21e
+      - VOICE_USER_ID=${VOICE_USER_ID:-}
       # URLs голосовых сервисов
       - STT_URL=http://stt:5000
       - TTS_URL=http://tts:5000

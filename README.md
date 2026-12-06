@@ -32,9 +32,7 @@ docker compose up --build -d auth music-mcp
 2. Check: `curl -X POST http://<host>:8001/whoami -H 'Content-Type: application/json' -d '{}'`
 3. Play: `search_tracks` → `play_music` (see [Tools](#tools)).
 
-The voice assistant needs GPUs and the external volume `open-webui-data`
-(`docker volume create open-webui-data` if you don't run Open WebUI):
-`docker compose up --build -d`.
+For the full voice assistant see [Voice assistant](#voice-assistant-docker) below.
 
 ### Docker notes
 
@@ -46,6 +44,78 @@ The voice assistant needs GPUs and the external volume `open-webui-data`
   On systemd hosts it also helps to start Docker after the user manager:
   `/etc/systemd/system/docker.service.d/10-wait-user-audio.conf` with
   `[Unit]` `Wants=user@1000.service` / `After=user@1000.service`.
+
+## Voice assistant (Docker)
+
+Pipeline: microphone → wake word (`local-wake`, by WAV references) → Silero VAD → **STT** (GigaAM)
+→ **LLM** with tool calls to `music-mcp` → **text preprocessor** (RUNorm) → **TTS** (Silero) → speakers.
+
+### Prerequisites
+
+- NVIDIA GPU + driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+  (`docker run --rm --gpus all ubuntu nvidia-smi` must work). STT can run on CPU: in
+  `docker-compose.yml` switch `stt` to `dockerfile: Dockerfile.cpu` and drop its `deploy:` block.
+- A microphone and speakers visible to the host sound server (PipeWire/PulseAudio, see Quick start):
+  `pactl list short sources` / `pactl list short sinks`. The default source and sink are used.
+- An **OpenAI-compatible LLM server** with tool calling (llama.cpp `llama-server`, vLLM, Ollama,
+  or a cloud API). Set in `.env`:
+  ```
+  LLM_URL=http://host.docker.internal:8000/v1   # server on the docker host
+  LLM_MODEL=gpt-oss-20b-Q4_K_M.gguf
+  LLM_API_KEY=                                  # if your server needs one
+  ```
+  `cli.py` reads the same `LLM_URL`; when you run it on the host use `http://localhost:<port>/v1`.
+
+### Start
+
+```bash
+cp .env.example .env                         # if not done yet
+docker volume create open-webui-data          # required by compose even without Open WebUI
+docker compose build gpu-base                 # base image for stt / tts / text_preprocessor — build it FIRST
+docker compose up --build -d                  # everything; first start downloads models (several GB)
+docker compose logs -f controller
+```
+
+Then log in to VK at `http://<host>:8080/auth` (see Quick start) and say the wake word.
+
+| Service | Port | |
+|---|---|---|
+| `stt` | 5001 | `POST /stt` (multipart `audio`) |
+| `tts` | 5002 | Silero TTS, speaker `TTS_SPEAKER` (default `xenia`) |
+| `text_preprocessor` | 5004 | normalises numbers/abbreviations for TTS |
+| `controller` | 5005 | the assistant loop |
+
+### Wake word and commands
+
+The repository ships the author's voice samples in `voice/controller/wake_ref/`, `stop_ref/` ("стоп" —
+leave follow-up mode) and `wait_ref/` ("подожди" — pause). Record your own for reliable detection:
+
+```bash
+pip install local-wake
+lwake record voice/controller/wake_ref/wake_word_1.wav --duration 2   # 3–4 takes of the wake word
+lwake record voice/controller/stop_ref/stop_word_1.wav --duration 2
+lwake record voice/controller/wait_ref/wait_word_1.wav --duration 2
+```
+
+Tune sensitivity with `WAKE_THRESHOLD` / `COMMAND_THRESHOLD` in `docker-compose.yml` (lower = stricter).
+Notification sounds live in `sounds/` (regenerate with `python generate_sounds.py`).
+
+### Chat history in Open WebUI (optional)
+
+The controller can write voice dialogs into Open WebUI's database (volume `open-webui-data`) so they
+appear in its UI. Set `VOICE_USER_ID` in `.env` to your Open WebUI user id; leave it empty to disable.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `/status` shows `token_present: false` | Log in at `http://<host>:8080/auth`. |
+| `VK API error 5: User authorization failed` | Token expired and silent refresh failed — check `docker compose logs auth`; the screenshot/HTML in the `debug/` folder of the `vk_data` volume shows what VK displayed; log in again at `/auth`. |
+| `No segments for queued track` | You run a version before 1.0.0 — VK now returns direct MP3 links. |
+| `music-mcp` not reachable on port 8001 | mcpo ≥ 0.0.22 needs `--host 0.0.0.0` (set in `music-mcp/Dockerfile`). |
+| No sound / `paplay` errors | `pactl info` must work for the user in `PULSE_DIR`; `/run/user/1000/pulse/native` must be a socket, not a directory (remove the directory and restart the sound server, then the containers). |
+| `pull access denied for ai-gpu-base` | Run `docker compose build gpu-base` before building the voice services. |
+| `external volume "open-webui-data" not found` | `docker volume create open-webui-data`. |
 
 # MCP server
 

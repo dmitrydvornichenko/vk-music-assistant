@@ -25,6 +25,10 @@ VK moved to the vk.ru domain and VK ID login (July 2026); token refresh and play
 - All VK endpoints default to the vk.ru domain and are configurable: `VK_WEB_URL`, `VK_OAUTH_URL`,
   `VK_REDIRECT_URI`, `VK_API_URL`, `VK_API_VERSION`, `VK_APP_ID`, `VK_SCOPES`; plus `MP3_CHUNK_BYTES`.
 - Published ports bind to `BIND_ADDR` (default `0.0.0.0`).
+- `VOICE_USER_ID` (Open WebUI user id) comes from `.env`, no hardcoded id; empty disables chat history.
+- `.env.example`: `VK_TOKEN` is empty by default (the auth service provides the token).
+- README: full start instructions for the voice assistant (GPU toolkit, `gpu-base` build order,
+  `open-webui-data` volume, LLM server, wake-word references) and a troubleshooting table.
 - Dependencies: playwright 1.58.0 → 1.65.3, aiohttp 3.13.3 → 3.14.5, mcp 1.26.0 → 1.30.0
   (2.x is not usable yet: mcpo requires `mcp<2`), mcpo 0.0.19 → 0.0.22, requests 2.32.5 → 2.34.2,
   pycryptodome 3.23.0 → 4.7.0. The auth image needs `libatomic1` for the new playwright driver.

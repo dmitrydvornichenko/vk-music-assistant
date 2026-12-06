@@ -124,7 +124,7 @@ RESET_PHRASES = [
 
 # Open WebUI БД для истории чатов
 WEBUI_DB_PATH = os.environ.get("WEBUI_DB_PATH", "/app/webui_data/webui.db")
-USER_ID = os.environ.get("VOICE_USER_ID", "ec3ddb7c-ea1e-4672-a94d-7c92c9eab21e")
+USER_ID = os.environ.get("VOICE_USER_ID", "")  # Open WebUI user id; empty = no chat history
 
 if not pulse_server:
     print("Задай PULSE_SERVER (например tcp:host.docker.internal:4713)", file=sys.stderr)
